@@ -50,7 +50,9 @@ def main():
     if code:
         raise SystemExit(code)  # moto-package has said why
     print(f"Hosting {ssid.decode()}; pairing details in {args.details}", flush=True)
-    result = subprocess.run([BUILD / "moto-package", "join-wifi"], env={**os.environ, "MOTO_WIFI_WAIT": str(args.wait)})
+    # One request: hosting waits for the phone to join, and asking again would only start the wait over.
+    env = {"MOTO_WIFI_TRIES": "1", **os.environ, "MOTO_WIFI_WAIT": str(args.wait)}
+    result = subprocess.run([BUILD / "moto-package", "join-wifi"], env=env)
     raise SystemExit(result.returncode)
 
 
