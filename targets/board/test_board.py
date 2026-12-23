@@ -75,6 +75,63 @@ class Descriptions(unittest.TestCase):
         self.assertIn("#define BOARD_TIMER_HZ 0xc65d40ull", header)
         self.assertIn("#define BOARD_FRAMEBUFFER_PA 0x79450000ull", header)
 
+    def test_the_handsets_layout_is_stated_once_and_fits(self):
+        handset = boards.load("xt2163dl")
+        values = boards.layout(handset)
+        self.assertEqual((values["catalog_limit"], values["catalog_banks"]), (0x170000, 2))
+        self.assertEqual((values["open_window"], values["service_window"]), (0xb0000, 0x80000))
+        self.assertEqual((values["root64_pa"], values["root64_size"]), (0x42800000, 0x200000))
+        # The flashed image ends where tools/phone_image.py handset_storage ends it.
+        self.assertEqual(boards.flashed_bytes(values), 20_844_032)
+        # What bounds the catalog limit, tightest first: the banks on disk, then the region in RAM.
+        self.assertEqual([room for _, room in boards.layout_room(handset)], [63_488, 65_428])
+        self.assertIn("#define BOARD_CATALOG_LIMIT 0x170000ull", boards.c_header(handset))
+        self.assertIn("pub const BOOT_B_APPS_OFFSET: u64 = 0x1400000;", boards.rust(handset))
+        self.assertIn("63,488 bytes before the installed apps' extent", boards.layout_report(handset))
+        # The emulated boards have no layout section, and their generated sources are as before.
+        self.assertIsNone(boards.layout(boards.load("qemu64")))
+        self.assertNotIn("CATALOG_LIMIT", boards.rust(boards.load("qemu64")))
+
+    def test_a_layout_whose_parts_do_not_fit_is_refused(self):
+        good = boards.load("xt2163dl")
+        def refused(part, key, value):
+            board = copy.deepcopy(good)
+            board["layout"][part][key] = value
+            with self.assertRaises(boards.BoardError) as caught:
+                boards.validate(board)
+            return str(caught.exception)
+        def accepted(part, key, value):
+            board = copy.deepcopy(good)
+            board["layout"][part][key] = value
+            boards.validate(board)
+        # The catalog limit may rise to the last whole sector the banks leave before the installed apps.
+        accepted("catalog", "limit", hex(0x170000 + 63_488))
+        self.assertIn("512 bytes too large for the installed apps' extent", refused("catalog", "limit", hex(0x170000 + 64_000)))
+        # With the apps' extent moved out of the way, the catalog region in RAM is the bound.
+        board = copy.deepcopy(good)
+        board["layout"]["boot_b"]["apps_offset"] = "0x01800000"
+        board["layout"]["catalog"]["limit"] = hex(0x170000 + 65_536)
+        with self.assertRaises(boards.BoardError) as caught:
+            boards.validate(board)
+        self.assertIn("catalog region in RAM", str(caught.exception))
+        self.assertIn("whole sectors", refused("catalog", "limit", "0x00170100"))
+        # A larger service window takes the USB trial scratch's room from the catalog.
+        self.assertIn("catalog region in RAM", refused("packages", "service_window", "0x000a0000"))
+        self.assertIn("not in order", refused("boot_b", "apps_offset", "0x00800000"))
+        self.assertIn("not in order", refused("boot_b", "apps_offset", "0x02000000"))
+        # The AArch64 root window lies in the kernel's RAM, clear of the other regions.
+        self.assertIn("kernel_ram", refused("root64", "pa", "0x44000000"))
+        self.assertIn("kernel_ram", refused("root64", "pa", "0x42800800"))
+        self.assertIn("full built-in catalog", refused("root64", "size", "0x00100000"))
+        board = copy.deepcopy(good)
+        board["memory"]["regions"]["wifi_dma"]["size"] = "0x00500000"
+        with self.assertRaises(boards.BoardError) as caught:
+            boards.validate(board)
+        self.assertIn("root64 overlaps region wifi_dma", str(caught.exception))
+        del good["layout"]["catalog"]["banks"]
+        with self.assertRaises(boards.BoardError):
+            boards.validate(good)
+
     def test_emulator_command_comes_from_the_board(self):
         command = boards.emulator(boards.load("qemu64"), [("a,b.bin", 0x48000000)], 0x48000000)
         self.assertEqual(command[:7], ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", "-smp", "4"])
@@ -267,6 +324,34 @@ class Supervisor(unittest.TestCase):
             dts = repo / "platform/sel4/board/moto-radio-memory.dts"
             dts.write_text(dts.read_text().replace("0x00d00000", "0x00c00000"))
             self.assertTrue(any("kernel_ram" in e for e in boards.fact_errors(boards.load("qemu64"), repo)))
+
+    def test_a_layout_number_changed_in_one_copy_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            for _, _, file, _, _ in boards.FACTS:
+                (repo / file).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(boards.REPO / file, repo / file)
+            shutil.copyfile(boards.REPO / "platform/sel4/board/moto-radio-memory.dts", repo / "platform/sel4/board/moto-radio-memory.dts")
+            handset = boards.load("xt2163dl")
+            self.assertEqual(boards.fact_errors(handset, repo), [])
+            def change(file, old, new):
+                path = repo / file
+                self.assertEqual(path.read_text().count(old), 1, old)
+                path.write_text(path.read_text().replace(old, new))
+                return boards.fact_errors(handset, repo)
+            # Storage's bank size raised without the supervisor's, the builder's or the driver's.
+            errors = change("system/package-manager/catalog_volume.rs", "pub const LIMIT: usize = 0x170000;", "pub const LIMIT: usize = 0x178000;")
+            self.assertEqual(errors, ["xt2163dl: the catalog limit is 0x178000 in system/package-manager/catalog_volume.rs, "
+                                      "0x170000 in the board file"])
+            # The flasher's idea of where the installed apps start.
+            errors = change("services/usb-diagnostics/host/moto-flash", "APPS_OFFSET = 20 * 1024 * 1024", "APPS_OFFSET = 24 * 1024 * 1024")
+            self.assertEqual(len(errors), 2)
+            self.assertIn("boot_b's layout is 0x10, 0x400, 0x18, 0x20 in services/usb-diagnostics/host/moto-flash", errors[1])
+            # The same numbers moved in the board file instead: every copy in the code is named.
+            moved = copy.deepcopy(boards.load("xt2163dl"))
+            moved["layout"]["packages"]["open_window"] = "0x000c0000"
+            files = [e.split(" in ")[1].split(",")[0] for e in boards.fact_errors(moved, boards.REPO)]
+            self.assertEqual(files, ["system/supervisor/supervisor.c", "image/packages/package_format.py"])
 
 
 if __name__ == "__main__":

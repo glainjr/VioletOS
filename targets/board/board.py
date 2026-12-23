@@ -12,6 +12,8 @@ emulator command line) instead of repeating the number.
                                                          hard-codes their device tables
     python3 targets/board/board.py rust qemu64 [-o FILE] constants for a Rust crate
     python3 targets/board/board.py c xt2163dl [-o FILE]  the same as a C header
+    python3 targets/board/board.py layout xt2163dl       the handset's size limits and boot_b layout,
+                                                         with the room left under each bound
     python3 targets/board/board.py sync                  rewrite the 32-bit boards' device windows
                                                          from system/supervisor/supervisor.c
 
@@ -131,7 +133,110 @@ def validate(board, name=None):
     for absent in board.get("absent", []):
         if absent in board.get("devices", {}):
             raise BoardError(f"{board['name']}: {absent} is listed as absent and as a device")
+    if "layout" in board:
+        _validate_layout(board)
     return board
+
+
+# Fixed parts of the formats the layout rules count: a package's header and
+# signature trailer (image/packages/package_format.py HEADER, TRAILER), the
+# loader's bank word at the end of the catalog region (supervisor.c), a disk
+# sector, and the stack a root window keeps above its image.
+PACKAGE_HEADER, PACKAGE_TRAILER, BANK_WORD, SECTOR, ROOT_STACK = 24, 80, 4, 512, 8192
+
+
+def layout(board):
+    """The board's `layout` section as numbers (None without one): the package
+    windows, the catalog limit, the AArch64 root window and boot_b."""
+    section = board.get("layout")
+    if section is None:
+        return None
+    def field(part, key):
+        try:
+            return number(section[part][key], f"layout.{part}.{key}")
+        except KeyError:
+            raise BoardError(f"{board['name']}: layout has no {part}.{key}") from None
+    return {
+        "open_window": field("packages", "open_window"), "service_window": field("packages", "service_window"),
+        "runtime_window": field("packages", "runtime_window"), "package_window": field("packages", "window"),
+        "catalog_limit": field("catalog", "limit"), "catalog_banks": field("catalog", "banks"),
+        "root64_pa": field("root64", "pa"), "root64_size": field("root64", "size"),
+        "boot_b_first_sector": field("boot_b", "first_sector"), "boot_b_last_sector": field("boot_b", "last_sector"),
+        "boot_b_storage_offset": field("boot_b", "storage_offset"), "boot_b_storage_sectors": field("boot_b", "storage_sectors"),
+        "boot_b_history_sectors": field("boot_b", "history_sectors"), "boot_b_apps_offset": field("boot_b", "apps_offset"),
+    }
+
+
+def flashed_bytes(values):
+    """Bytes of boot_b the flashed image fills (tools/phone_image.py handset_storage): the boot
+    image's part, the marker sector, the storage volume, the boot history, the banks' header
+    sector, then each bank's descriptor sector and catalog."""
+    sectors = (1 + values["boot_b_storage_sectors"] + values["boot_b_history_sectors"] + 1
+               + values["catalog_banks"] * (1 + values["catalog_limit"] // SECTOR))
+    return values["boot_b_storage_offset"] + SECTOR * sectors
+
+
+def layout_room(board):
+    """[(what bounds the catalog limit, bytes it could still grow by)], tightest first."""
+    values = layout(board)
+    region = board["memory"]["regions"]["catalog"]
+    trial = BANK_WORD + PACKAGE_HEADER + values["service_window"] + PACKAGE_TRAILER
+    in_ram = number(region["size"], "catalog") - values["catalog_limit"] - trial
+    on_disk = (values["boot_b_apps_offset"] - flashed_bytes(values)) // values["catalog_banks"] // SECTOR * SECTOR
+    return sorted([("the installed apps' extent in boot_b (each bank)", on_disk),
+                   ("the catalog region in RAM, shared with the USB trial scratch", in_ram)], key=lambda row: row[1])
+
+
+def _validate_layout(board):
+    values = layout(board)
+    name = board["name"]
+    for key in ("open_window", "service_window", "runtime_window", "package_window", "catalog_limit", "catalog_banks",
+                "root64_size", "boot_b_storage_sectors", "boot_b_history_sectors"):
+        if values[key] <= 0:
+            raise BoardError(f"{name}: layout {key} is not positive")
+    if values["catalog_limit"] % SECTOR or values["boot_b_storage_offset"] % SECTOR or values["boot_b_apps_offset"] % SECTOR:
+        raise BoardError(f"{name}: layout catalog limit and boot_b offsets must be whole sectors")
+    slot = (values["boot_b_last_sector"] + 1 - values["boot_b_first_sector"]) * SECTOR
+    if not 0 < values["boot_b_storage_offset"] < values["boot_b_apps_offset"] < slot:
+        raise BoardError(f"{name}: layout boot_b offsets are not in order inside the slot")
+    if "catalog" not in board["memory"].get("regions", {}):
+        raise BoardError(f"{name}: layout needs the catalog region")
+    for what, room in layout_room(board):
+        if room < 0:
+            raise BoardError(f"{name}: a {values['catalog_limit']:#x}-byte catalog is {-room} bytes too large for {what}")
+    start, end = values["root64_pa"], values["root64_pa"] + values["root64_size"]
+    kernel_ram = [(number(r["pa"], "pa"), number(r["size"], "size")) for r in board["memory"].get("kernel_ram", [])]
+    if start % 4096 or end % 4096 or not any(pa <= start and end <= pa + size for pa, size in kernel_ram):
+        raise BoardError(f"{name}: layout root64 is not a page-aligned range inside one kernel_ram range")
+    for label, region in board["memory"].get("regions", {}).items():
+        pa, size = number(region["pa"], label), number(region["size"], label)
+        # The 32-bit image's kernel and root regions are not the AArch64 image's.
+        if label not in ("kernel", "root") and start < pa + size and pa < end:
+            raise BoardError(f"{name}: layout root64 overlaps region {label}")
+    if values["root64_size"] < values["catalog_limit"] + ROOT_STACK:
+        raise BoardError(f"{name}: layout root64 cannot hold a full built-in catalog and the root stack")
+
+
+def layout_report(board):
+    values = layout(board)
+    if values is None:
+        raise BoardError(f"{board['name']} has no layout section")
+    lines = [f"{board['name']}: {board['title']}", "", "Package windows (the largest image of each kind):"]
+    for key, what in (("open_window", "the Open Runtime"), ("service_window", "a service with its own stack"),
+                      ("runtime_window", "Runtime"), ("package_window", "any other package")):
+        lines.append(f"  {values[key]:#9x}  {values[key]:>9,} bytes  {what}")
+    lines += ["", f"Catalog limit: {values['catalog_limit']:#x} ({values['catalog_limit']:,} bytes), {values['catalog_banks']} banks in boot_b",
+              "  It could rise by at most:"]
+    lines += [f"  {room:>9,} bytes before {what}" for what, room in layout_room(board)]
+    end = flashed_bytes(values)
+    lines += ["", "boot_b (byte offsets in the slot):",
+              f"  {0:#10x}  the boot image, up to {values['boot_b_storage_offset']:,} bytes",
+              f"  {values['boot_b_storage_offset']:#10x}  marker sector, {values['boot_b_storage_sectors']}-sector storage volume, "
+              f"{values['boot_b_history_sectors']}-sector boot history, banks' header, {values['catalog_banks']} catalog banks",
+              f"  {end:#10x}  end of the flashed image ({end:,} bytes); {values['boot_b_apps_offset'] - end:,} bytes spare",
+              f"  {values['boot_b_apps_offset']:#10x}  the installed apps' extent, to the end of the slot",
+              "", f"AArch64 root window: {values['root64_size']:#x} bytes at {values['root64_pa']:#x}"]
+    return "\n".join(lines) + "\n"
 
 
 def _shared(board, label):
@@ -155,6 +260,8 @@ def constants(board):
     for label, device in sorted(board.get("devices", {}).items()):
         rows.append((f"{label.upper()}_PA", number(device["pa"], label), device.get("what", device.get("kind", label))))
         rows.append((f"{label.upper()}_SIZE", number(device["size"], label), ""))
+    for key, value in (layout(board) or {}).items():
+        rows.append((key.upper(), value, "layout" if key == "open_window" else ""))
     return rows
 
 
@@ -417,6 +524,8 @@ def _region(board, name, key):
     return number(board["memory"]["regions"][name][key], name)
 
 
+HEX = "0x[0-9a-fA-F]+"
+
 # Board facts that code outside this directory still states for itself:
 # (boards, what, file, pattern with one group per value, the values the board file gives).
 FACTS = [
@@ -445,6 +554,46 @@ FACTS = [
      lambda b: [_region(b, "initfs", "pa")]),
     (("qemu",), "the staging address", "platform/sel4/loader/qemu-entry.S", r"ldr r0, =(0x[0-9a-f]+)\n    ldr r1, =0x40008000",
      lambda b: [_region(b, "staging", "pa")]),
+    # The handset's layout section (layout()): every place that repeats one of its numbers.
+    (("xt2163dl",), "the catalog limit", "image/packages/package_format.py", rf"HANDSET_LIMIT = ({HEX})",
+     lambda b: [layout(b)["catalog_limit"]]),
+    (("xt2163dl",), "the catalog limit", "system/supervisor/supervisor.c",
+     rf"#if defined\(VIOLET_MOTO\)[^\n]*\nenum \{{ CATALOG_LIMIT = ({HEX}) \}};",
+     lambda b: [layout(b)["catalog_limit"]]),
+    (("xt2163dl",), "the catalog limit", "system/package-manager/catalog_volume.rs",
+     rf"#\[cfg\(any\(package_catalog, large_catalog\)\)\]\npub const LIMIT: usize = ({HEX});",
+     lambda b: [layout(b)["catalog_limit"]]),
+    (("xt2163dl",), "the catalog banks", "targets/moto-g-pure/emmc.rs", rf"const COUNT: usize = (\d+) \* \(1 \+ ({HEX}) / 512\);",
+     lambda b: [layout(b)["catalog_banks"], layout(b)["catalog_limit"]]),
+    (("xt2163dl",), "the catalog banks", "tools/phone_image.py",
+     r'history v1\\n"\.ljust\(512, b"\\0"\) \+ bytes\((\d+)\)\n    banks = (\d+) \* \(1 \+ catalog_limit // 512\)',
+     lambda b: [(layout(b)["boot_b_history_sectors"] - 1) * SECTOR, layout(b)["catalog_banks"]]),
+    (("xt2163dl",), "the Open Runtime's and a service's package windows", "system/supervisor/supervisor.c",
+     rf"enum \{{ OPEN_WINDOW = ({HEX}), SERVICE_WINDOW = ({HEX}) \}};",
+     lambda b: [layout(b)["open_window"], layout(b)["service_window"]]),
+    (("xt2163dl",), "the package windows", "image/packages/package_format.py",
+     rf"if identity == 3:\n        return ({HEX})\n    if identity == 24:\n        return ({HEX})\n"
+     rf"    return ({HEX}) if identity in OWN_STACK else ({HEX})",
+     lambda b: [layout(b)[k] for k in ("runtime_window", "open_window", "service_window", "package_window")]),
+    (("xt2163dl",), "the AArch64 root window", "targets/moto-g-pure/build64.py", rf"ROOT_PA = ({HEX})[^\n]*\nROOT_BYTES = ({HEX})",
+     lambda b: [layout(b)["root64_pa"], layout(b)["root64_size"]]),
+    (("xt2163dl",), "boot_b and its storage volume", "targets/moto-g-pure/storage_volume.rs",
+     r"pub const BOOT_B: u32 = ([\d_]+);\nconst END_B: u32 = ([\d_]+);\n"
+     r"pub const MARKER: u32 = BOOT_B \+ (\d+) \* 1024 \* 1024 / 512;\npub const SECTORS: usize = (\d+);",
+     lambda b: [layout(b)["boot_b_first_sector"], layout(b)["boot_b_last_sector"], layout(b)["boot_b_storage_offset"] >> 20,
+                layout(b)["boot_b_storage_sectors"]]),
+    (("xt2163dl",), "the installed apps' extent", "targets/moto-g-pure/storage_volume.rs",
+     r"pub const APPS: u32 = BOOT_B \+ (\d+) \* 1024 \* 1024 / 512;", lambda b: [layout(b)["boot_b_apps_offset"] >> 20]),
+    (("xt2163dl",), "boot_b's layout", "services/usb-diagnostics/host/moto-flash",
+     r"MARKER_OFFSET = (\d+) \* 1024 \* 1024[^\n]*\nSTORAGE_BYTES = (\d+) \* 1024\n"
+     r"APPS_OFFSET = (\d+) \* 1024 \* 1024[^\n]*\nBOOT_B_BYTES = (\d+) \* 1024 \* 1024",
+     lambda b: [layout(b)["boot_b_storage_offset"] >> 20, layout(b)["boot_b_storage_sectors"] * SECTOR >> 10, layout(b)["boot_b_apps_offset"] >> 20,
+                (layout(b)["boot_b_last_sector"] + 1 - layout(b)["boot_b_first_sector"]) * SECTOR >> 20]),
+    (("xt2163dl",), "where boot_b's storage starts", "tools/phone_image.py", r"marker_offset = (\d+) \* 1024 \*\* 2",
+     lambda b: [layout(b)["boot_b_storage_offset"] >> 20]),
+    (("xt2163dl",), "where the installed apps start", "tools/phone_image.py",
+     r'if len\(image\) > (\d+) \* 1024 \*\* 2:\n        raise ValueError\("catalog banks overlap',
+     lambda b: [layout(b)["boot_b_apps_offset"] >> 20]),
 ]
 
 
@@ -514,7 +663,7 @@ def sync(name, text=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["list", "check", "rust", "c", "sync"])
+    parser.add_argument("command", choices=["list", "check", "rust", "c", "sync", "layout"])
     parser.add_argument("board", nargs="?")
     parser.add_argument("-o", "--output", type=Path)
     args = parser.parse_args()
@@ -538,7 +687,7 @@ def main():
             return
         if not args.board:
             parser.error("name a board")
-        text = (rust if args.command == "rust" else c_header)(load(args.board))
+        text = {"rust": rust, "c": c_header, "layout": layout_report}[args.command](load(args.board))
         if args.output:
             args.output.write_text(text)
         else:

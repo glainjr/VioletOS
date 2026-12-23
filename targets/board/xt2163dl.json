@@ -60,7 +60,7 @@
       "catalog": {
         "pa": "0x43c00000",
         "size": "0x00200000",
-        "what": "installed catalog (up to 1.25 MiB), USB trial scratch and the loader's bank word"
+        "what": "installed catalog (up to layout.catalog.limit), USB trial scratch and the loader's bank word"
       },
       "firmware": {
         "pa": "0x43e00000",
@@ -87,6 +87,35 @@
         "size": "0x00011000",
         "what": "the eMMC controller's DMA descriptors and 64 KiB bounce buffer (Storage)"
       }
+    }
+  },
+  "layout": {
+    "what": "The size limits the images must meet and where VioletOS keeps its data in boot_b, each stated once. `board.py check` compares every copy in the code with these and refuses a layout whose parts no longer fit; `board.py layout xt2163dl` prints it with the room left.",
+    "packages": {
+      "open_window": "0x000b0000",
+      "service_window": "0x00080000",
+      "runtime_window": "0x00038000",
+      "window": "0x0003e000",
+      "what": "the largest package image: the Open Runtime, a service with its own stack, Runtime, any other"
+    },
+    "catalog": {
+      "limit": "0x00170000",
+      "banks": 2,
+      "what": "the largest package catalog: the built-in one in the supervisor's image, each bank in boot_b, and the installed one in the `catalog` region, which also holds the USB trial scratch (one service package)"
+    },
+    "root64": {
+      "pa": "0x42800000",
+      "size": "0x00200000",
+      "what": "the AArch64 image's root window: the supervisor's image with the built-in catalog, then its stack (the 32-bit image's is the `root` region)"
+    },
+    "boot_b": {
+      "first_sector": 2000896,
+      "last_sector": 2066431,
+      "storage_offset": "0x01000000",
+      "storage_sectors": 2048,
+      "history_sectors": 3,
+      "apps_offset": "0x01400000",
+      "what": "slot B from the factory partition table. The boot image ends before storage_offset; there the marker sector, the storage volume, the boot history, the banks' header sector and the catalog banks (a descriptor sector and `catalog.limit` bytes each) follow, all before the installed apps' extent at apps_offset"
     }
   },
   "devices": {
